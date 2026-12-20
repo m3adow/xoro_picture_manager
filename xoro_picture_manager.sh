@@ -27,6 +27,8 @@ ALLOWED_MIME_TYPES="${ALLOWED_MIME_TYPES:-"image/jpeg"}"
 STORAGE="${STORAGE:-internal}"
 # Max seconds to wait for the frame after a reboot
 BOOT_TIMEOUT="${BOOT_TIMEOUT:-"300"}"
+# Max seconds for one adb call; adb has no timeouts of its own
+ADB_TIMEOUT="${ADB_TIMEOUT:-"30"}"
 # Abort uploading after this many failures (formerly UPLOAD_RETRIES)
 MAX_UPLOAD_FAILURES="${MAX_UPLOAD_FAILURES:-"${UPLOAD_RETRIES:-"10"}"}"
 
@@ -40,7 +42,7 @@ STATE_FILE="${STATE_FILE:-"/var/tmp/xoro_pictures.state"}"
 LOCK_FILE="${LOCK_FILE:-"${STATE_FILE}.lock"}"
 CURL_OPTS=(--silent --show-error --globoff --ftp-method nocwd --connect-timeout 10 --max-time 300)
 
-for VAR in XORO_PORT BOOT_TIMEOUT MAX_UPLOAD_FAILURES MAX_PICS COVERAGE_PERCENTAGE
+for VAR in XORO_PORT BOOT_TIMEOUT ADB_TIMEOUT MAX_UPLOAD_FAILURES MAX_PICS COVERAGE_PERCENTAGE
 do
   if [[ ! "${!VAR}" =~ ^[1-9][0-9]*$ ]]
   then
@@ -73,9 +75,27 @@ date_echo() {
 
 trap 'RC=$?; date_echo "ERROR: \"${BASH_COMMAND}\" failed with exit code ${RC} at line ${LINENO}" >&2' ERR
 
-# Keep the lock fd away from the daemonized adb server
+# Keep the lock fd away from the daemonized adb server, and never let one adb call hang the run
 adb() {
-  command adb "$@" 9>&-
+  timeout --kill-after=5 "${ADB_TIMEOUT}" adb "$@" 9>&-
+}
+
+stop_adb_server() {
+  # kill-server hangs while the server holds the connection of a frame that is rebooting
+  if adb kill-server
+  then
+    return
+  fi
+  date_echo "WARNING: adb kill-server timed out, killing the adb server process"
+  local PROC CMDLINE
+  for PROC in /proc/[0-9]*
+  do
+    CMDLINE="$(tr '\0' ' ' < "${PROC}/cmdline" 2> /dev/null)" || continue
+    if [[ "${CMDLINE}" == *adb*"tcp:${ANDROID_ADB_SERVER_PORT:-5037} fork-server"* ]]
+    then
+      kill -9 "${PROC#/proc/}" 2> /dev/null || true
+    fi
+  done
 }
 
 discover_pictures() {
@@ -204,7 +224,7 @@ reactivate_xoro() {
   adb -s "${ADB_SERIAL}" shell reboot || true
   # Sometimes reboot returns too fast, so wait 5 secs to be sure device is offline
   sleep 5
-  adb kill-server
+  stop_adb_server
 
   # Wait for the device to become responsive again
   local WAITED=0
@@ -241,7 +261,7 @@ reactivate_xoro() {
     adb -s "${ADB_SERIAL}" shell "input keyevent 22"
   fi
   # Stop adb again
-  adb kill-server
+  stop_adb_server
 }
 
 cleanup_state_file() {
